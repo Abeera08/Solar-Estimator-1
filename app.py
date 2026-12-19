@@ -78,24 +78,24 @@ def main() -> None:
         city = st.selectbox("City", list(CITIES.keys()))
         city_meta = CITIES[city]
 
-        monthly_kwh = st.number_input("Avg. Monthly Consumption (kWh)", min_value=100, max_value=500000, value=1200, step=100)
+        monthly_kwh = st.number_input("Avg. Monthly Consumption (kWh)", min_value=100, max_value=500000, value=652, step=50)
         sanctioned_load = st.number_input("Sanctioned Load (kW)", min_value=1.0, max_value=2000.0, value=10.0, step=1.0)
         roof_area_sqft = st.number_input("Available Roof Area (sq. ft., 0 = skip check)", min_value=0, max_value=100000, value=0, step=50)
-        daytime_share = st.slider("Daytime Load Share (%)", 10, 95, 45)
+        daytime_share = st.slider("Daytime Load Share (%)", 10, 95, 40)
 
         backup_hours = st.slider(
             "Battery Backup Target (hrs)",
             0,
             24,
-            6 if topology != "On-Grid" else 0,
+            4 if topology != "On-Grid" else 0,
             disabled=(topology == "On-Grid"),
         )
         critical_load_kw = st.number_input(
             "Critical / Backup Load (kW)",
             min_value=0.5,
             max_value=500.0,
-            value=2.0,
-            step=0.5,
+            value=2.6,
+            step=0.2,
             disabled=(topology == "On-Grid"),
         )
         battery_chemistry = st.selectbox(
@@ -107,25 +107,33 @@ def main() -> None:
             "Battery Replacement Cost (% of current)",
             40,
             100,
-            70,
+            85,
             disabled=(topology == "On-Grid"),
         )
 
         panel_watts = st.selectbox("Panel Wattage (W)", [585, 615, 645, 700], index=1)
         shading = st.selectbox("Shading Level", ["None", "Light", "Moderate", "Heavy"])
-        obstruction_deg = st.slider("Horizon / Parapet Shade Angle (°)", 0, 45, 12)
+        obstruction_deg = st.slider("Horizon / Parapet Shade Angle (°)", 0, 45, 10)
 
         st.header("3. Tariff & Net Billing (2026)")
-        import_tariff = st.number_input("Grid Import Tariff (PKR/kWh)", min_value=15.0, max_value=120.0, value=58.0, step=1.0)
+        import_tariff = st.number_input("Effective Grid Import Tariff (PKR/kWh)", min_value=15.0, max_value=120.0, value=47.06, step=0.5)
         export_rate = st.number_input("Export Buyback Rate (PKR/kWh)", min_value=1.0, max_value=50.0, value=11.0, step=0.5)
         fixed_charge_per_kw = st.number_input(
             "Monthly Fixed Charge (PKR/kW)",
             min_value=0.0,
             max_value=2000.0,
-            value=300.0,
-            step=50.0,
+            value=337.5,
+            step=12.5,
             disabled=(topology == "Off-Grid"),
         )
+
+        with st.expander("Advanced: ToU & Escalation"):
+            use_tou = st.checkbox("Enable ToU Peak/Off-Peak Shifting", value=False, disabled=(topology == "Off-Grid"))
+            off_peak_tariff = st.number_input("Off-Peak Rate (PKR/kWh)", min_value=10.0, max_value=120.0, value=34.53, step=0.5)
+            peak_tariff = st.number_input("Peak Rate (PKR/kWh)", min_value=10.0, max_value=150.0, value=46.85, step=0.5)
+            peak_share_evening = st.slider("Peak Share of Shifted Load", 0.0, 1.0, 0.25, step=0.05)
+            import_esc_pct = st.slider("Import Tariff Escalation (%/yr)", 0.0, 15.0, 5.0, step=0.5)
+            export_esc_pct = st.slider("Export Buyback Escalation (%/yr)", 0.0, 10.0, 2.0, step=0.5)
 
         run_btn = st.button("Generate Estimate", type="primary", use_container_width=True)
 
@@ -155,6 +163,12 @@ def main() -> None:
             "import_tariff_pkr_kwh": import_tariff,
             "export_buyback_pkr_kwh": export_rate,
             "fixed_charge_per_kw": fixed_charge_per_kw,
+            "use_tou_shifting": use_tou,
+            "off_peak_tariff_pkr_kwh": off_peak_tariff,
+            "peak_tariff_pkr_kwh": peak_tariff,
+            "peak_share_of_evening": peak_share_evening,
+            "import_escalation_rate": import_esc_pct / 100.0,
+            "export_escalation_rate": export_esc_pct / 100.0,
         }
 
         calc_data = compute_solar_estimate(params)
@@ -231,6 +245,10 @@ def main() -> None:
         f"{est_kwh:,} kWh/mo avg • Sanctioned Load {meta['sanctioned_load']} kW"
     )
 
+    bom_sum = sum(row["est_cost_pkr"] for row in data["bom"])
+    if bom_sum != data["cost_estimate"]["total_pkr"]:
+        st.error(f"BOM mismatch detected: BOM sum PKR {bom_sum:,} vs KPI PKR {data['cost_estimate']['total_pkr']:,}.")
+
     if data.get("capped_by_sanctioned"):
         st.warning(
             f"PV capacity was capped at **{data['system_capacity_kw']} kW** to comply with your "
@@ -292,14 +310,23 @@ def main() -> None:
         col_r.plotly_chart(fig_cf, use_container_width=True)
 
         st.info(
-            f"**Annual Self-Consumed:** {gen['self_consumed_kwh_yr']:,} kWh (retail tariff)  |  "
-            f"**Annual Exported:** {gen['exported_kwh_yr']:,} kWh (net billing rate)  |  "
+            f"**Annual Self-Consumed:** {gen['self_consumed_kwh_yr']:,} kWh (incl. {gen['shifted_kwh_yr']:,} kWh shifted)  |  "
+            f"**Annual Exported:** {gen['exported_kwh_yr']:,} kWh  |  "
             f"**Fixed Charges Deducted:** PKR {fin['annual_fixed_charges_pkr']:,}/yr  |  "
             f"**Net Year-1 Savings:** PKR {fin['annual_savings_pkr']:,}"
         )
+
+        st_test = fin["stress_test"]
+        with st.expander("±15% Sensitivity Stress Test"):
+            st.write(
+                f"Under **-15% daytime share, -20% export rate, and +15% installed cost**: "
+                f"Payback ≈ **{st_test['payback_years']} yrs**, 25-yr ROI ≈ **{st_test['roi_25yr_percent']}%**, "
+                f"Year-25 cashflow ≈ **PKR {st_test['year25_cashflow_pkr']:,.0f}**."
+            )
+
         st.caption(
             "Note: Savings deduct fixed sanctioned-load charges. Real-world bills may also include variable "
-            "FFCA, QTA, electricity duty, and GST/withholding taxes depending on your DISCO and slab."
+            "FFCA, QTA, electricity duty, and GST/withholding taxes depending on your DISCO/KE and slab."
         )
 
     with tabs[1]:
