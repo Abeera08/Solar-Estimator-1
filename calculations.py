@@ -27,8 +27,10 @@ SHADING_PR_FACTORS = {
 # Monthly seasonal solar irradiation multipliers relative to city annual average PSH
 SEASONAL_FACTORS = [0.76, 0.86, 1.00, 1.12, 1.22, 1.24, 1.10, 1.04, 1.02, 0.96, 0.84, 0.74]
 
-# Monthly residential/commercial consumption curve (summer AC peak vs. winter dip, avg = 1.00)
-CONSUMPTION_SEASONAL_FACTORS = [0.72, 0.74, 0.86, 1.02, 1.26, 1.38, 1.34, 1.28, 1.12, 0.86, 0.72, 0.70]
+# Monthly residential/commercial consumption curve (normalized around mean = 1.00)
+_RAW_CONSUMPTION_FACTORS = [0.72, 0.74, 0.86, 1.02, 1.26, 1.38, 1.34, 1.28, 1.12, 0.86, 0.72, 0.70]
+_CONSUMPTION_MEAN = sum(_RAW_CONSUMPTION_FACTORS) / len(_RAW_CONSUMPTION_FACTORS)
+CONSUMPTION_SEASONAL_FACTORS = [round(x / _CONSUMPTION_MEAN, 4) for x in _RAW_CONSUMPTION_FACTORS]
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -46,7 +48,6 @@ def _inverter_cost_pkr(inverter_kw: float, topology: str) -> int:
         if inverter_kw <= 12:
             return 560_000
         return int(round(inverter_kw * 50_000, -3))
-    # Off-Grid
     return int(round(max(160_000, inverter_kw * 34_000), -3))
 
 
@@ -87,13 +88,49 @@ def _net_billing_cost(capacity_kw: float, topology: str) -> tuple[int, int]:
 
 def _pick_inverter_kw(dc_kw: float, sanctioned_load_kw: float, topology: str) -> float:
     standard_sizes = [3, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 150, 200, 250]
-    target = dc_kw / 1.15  # Allow modest DC/AC oversizing
+    target = dc_kw / 1.15
     if topology != "Off-Grid":
         target = min(target, sanctioned_load_kw)
     for sz in standard_sizes:
         if sz >= target:
             return float(sz)
     return float(math.ceil(target / 10.0) * 10)
+
+
+def _simulate_cashflow(
+    total_pkr: float,
+    battery_cost: float,
+    battery_repl_cost_factor: float,
+    repl_years: set[int],
+    year1_savings: float,
+    import_escalation: float = 0.05,
+    export_escalation: float = 0.02,
+    self_consumed_kwh: float = 0.0,
+    exported_kwh: float = 0.0,
+    import_tariff: float = 47.0,
+    export_rate: float = 11.0,
+) -> tuple[list[int], float]:
+    """Returns (cumulative_cashflow_25yr, roi_25yr_percent)."""
+    cum = -total_pkr
+    cf_25yr: list[int] = []
+    total_kwh = max(1.0, self_consumed_kwh + exported_kwh)
+    self_share = self_consumed_kwh / total_kwh
+    exp_share = exported_kwh / total_kwh
+
+    for yr in range(1, 26):
+        deg = (1.0 - 0.005) ** (yr - 1)
+        imp_esc = (1.0 + import_escalation) ** (yr - 1)
+        exp_esc = (1.0 + export_escalation) ** (yr - 1)
+        blended_esc = (self_share * imp_esc + exp_share * exp_esc) if (self_consumed_kwh + exported_kwh) > 0 else imp_esc
+
+        om_cost = total_pkr * 0.008 * ((1.0 + 0.03) ** (yr - 1))
+        bat_repl = battery_cost * battery_repl_cost_factor if yr in repl_years else 0.0
+        net_yr = (year1_savings * deg * blended_esc) - om_cost - bat_repl
+        cum += net_yr
+        cf_25yr.append(round(cum))
+
+    roi_25yr_pct = round((cf_25yr[-1] / max(1.0, total_pkr)) * 100.0, 1)
+    return cf_25yr, roi_25yr_pct
 
 
 def compute_solar_estimate(params: dict[str, Any]) -> dict[str, Any]:
@@ -116,6 +153,14 @@ def compute_solar_estimate(params: dict[str, Any]) -> dict[str, Any]:
     battery_repl_cost_factor = float(params.get("battery_repl_cost_factor", 0.70))
     available_roof_sqft = float(params.get("roof_area_sqft", 0))
     battery_chemistry = params.get("battery_chemistry", "LiFePO4 51.2V")
+
+    use_tou = bool(params.get("use_tou_shifting", False))
+    off_peak_tariff = float(params.get("off_peak_tariff_pkr_kwh", import_tariff))
+    peak_tariff = float(params.get("peak_tariff_pkr_kwh", import_tariff))
+    peak_share_of_evening = float(params.get("peak_share_of_evening", 0.25))
+
+    import_escalation = float(params.get("import_escalation_rate", 0.05))
+    export_escalation = float(params.get("export_escalation_rate", 0.02))
 
     # 1. Combined Performance Ratio
     base_pr = SHADING_PR_FACTORS.get(shading_level, 0.78)
@@ -144,7 +189,6 @@ def compute_solar_estimate(params: dict[str, Any]) -> dict[str, Any]:
     dc_ac_ratio = round(system_capacity_kw / max(1.0, inverter_kw), 2)
 
     # 3. Phase, MPPT & String configuration
-    # NEPRA 2026 requires 3-phase (400V) for net billing on grid-tied/hybrid systems.
     if topology in ("On-Grid", "Hybrid") or inverter_kw > 6:
         phase = "Three-Phase"
         mppt_count = 2 if inverter_kw <= 15 else 3
@@ -303,43 +347,91 @@ def compute_solar_estimate(params: dict[str, Any]) -> dict[str, Any]:
     # 7. Split-bucket NEPRA 2026 Net Billing Financials (monthly seasonal loop)
     daytime_frac = daytime_share_pct / 100.0
     self_consumed_kwh = 0.0
+    shifted_kwh_total = 0.0
     exported_kwh = 0.0
+    energy_savings_total = 0.0
+
     for m_gen, m_cons in zip(monthly_gen, monthly_consumption):
         direct_self = min(m_gen, m_cons * daytime_frac)
         rem_gen = max(0.0, m_gen - direct_self)
         rem_dem = max(0.0, m_cons - direct_self)
         if battery_backup["required"]:
-            max_shift_mo = battery_backup["usable_kwh"] * 25.0  # ~25 cycles/month
+            max_shift_mo = battery_backup["usable_kwh"] * 25.0
             bat_shift = min(rem_gen, rem_dem, max_shift_mo)
         else:
             bat_shift = 0.0
         m_self = direct_self + bat_shift
         m_exp = max(0.0, m_gen - m_self) if topology != "Off-Grid" else 0.0
+
         self_consumed_kwh += m_self
+        shifted_kwh_total += bat_shift
         exported_kwh += m_exp
 
+        if use_tou:
+            peak_shifted = bat_shift * max(0.0, min(1.0, peak_share_of_evening))
+            offpeak_shifted = bat_shift - peak_shifted
+            m_savings = (
+                direct_self * off_peak_tariff
+                + offpeak_shifted * off_peak_tariff
+                + peak_shifted * peak_tariff
+                + m_exp * export_rate
+            )
+        else:
+            m_savings = m_self * import_tariff + m_exp * export_rate
+        energy_savings_total += m_savings
+
     annual_fixed_charges = round(sanctioned_load_kw * fixed_charge_per_kw * 12.0) if topology != "Off-Grid" else 0.0
-    gross_year1_savings = round(self_consumed_kwh * import_tariff + exported_kwh * export_rate)
+    gross_year1_savings = round(energy_savings_total)
     year1_savings = max(0, round(gross_year1_savings - annual_fixed_charges))
     payback_years = round(total_pkr / max(1.0, year1_savings), 2)
 
-    # 25-year cumulative cashflow
-    cum = -total_pkr
-    cf_25yr = []
-    repl_years = set()
+    repl_years: set[int] = set()
     if battery_backup["required"]:
         repl_years = {10, 20} if "LiFePO4" in battery_backup["chemistry"] else {4, 8, 12, 16, 20}
 
-    for yr in range(1, 26):
-        deg = (1.0 - 0.005) ** (yr - 1)
-        esc = (1.0 + 0.05) ** (yr - 1)
-        om_cost = total_pkr * 0.008 * ((1.0 + 0.03) ** (yr - 1))
-        bat_repl = battery_cost * battery_repl_cost_factor if yr in repl_years else 0.0
-        net_yr = (year1_savings * deg * esc) - om_cost - bat_repl
-        cum += net_yr
-        cf_25yr.append(round(cum))
+    cf_25yr, roi_25yr_pct = _simulate_cashflow(
+        total_pkr=total_pkr,
+        battery_cost=battery_cost,
+        battery_repl_cost_factor=battery_repl_cost_factor,
+        repl_years=repl_years,
+        year1_savings=year1_savings,
+        import_escalation=import_escalation,
+        export_escalation=export_escalation,
+        self_consumed_kwh=self_consumed_kwh,
+        exported_kwh=exported_kwh,
+        import_tariff=import_tariff,
+        export_rate=export_rate,
+    )
 
-    roi_25yr_pct = round((cf_25yr[-1] / max(1.0, total_pkr)) * 100.0, 1)
+    # Stress test (-15% daytime share, -20% export rate, +15% installed cost)
+    stressed_cost = total_pkr * 1.15
+    stressed_day_frac = max(0.05, (daytime_share_pct - 15.0) / 100.0)
+    stressed_exp_rate = max(1.0, export_rate * 0.80)
+    s_self = 0.0
+    s_exp = 0.0
+    for m_gen, m_cons in zip(monthly_gen, monthly_consumption):
+        d_self = min(m_gen, m_cons * stressed_day_frac)
+        rem_g = max(0.0, m_gen - d_self)
+        rem_d = max(0.0, m_cons - d_self)
+        b_sh = min(rem_g, rem_d, battery_backup["usable_kwh"] * 25.0) if battery_backup["required"] else 0.0
+        m_s = d_self + b_sh
+        m_e = max(0.0, m_gen - m_s) if topology != "Off-Grid" else 0.0
+        s_self += m_s
+        s_exp += m_e
+    s_year1 = max(1.0, (s_self * import_tariff + s_exp * stressed_exp_rate) - annual_fixed_charges)
+    s_cf, s_roi = _simulate_cashflow(
+        total_pkr=stressed_cost,
+        battery_cost=battery_cost * 1.15,
+        battery_repl_cost_factor=battery_repl_cost_factor,
+        repl_years=repl_years,
+        year1_savings=s_year1,
+        import_escalation=import_escalation,
+        export_escalation=export_escalation,
+        self_consumed_kwh=s_self,
+        exported_kwh=s_exp,
+        import_tariff=import_tariff,
+        export_rate=stressed_exp_rate,
+    )
 
     # 8. Sun-path & inter-row spacing
     optimal_tilt = round(lat, 1)
@@ -397,6 +489,7 @@ def compute_solar_estimate(params: dict[str, Any]) -> dict[str, Any]:
             "monthly_kwh": monthly_gen,
             "monthly_consumption_kwh": monthly_consumption,
             "self_consumed_kwh_yr": round(self_consumed_kwh),
+            "shifted_kwh_yr": round(shifted_kwh_total),
             "exported_kwh_yr": round(exported_kwh),
         },
         "cost_estimate": {
@@ -412,6 +505,11 @@ def compute_solar_estimate(params: dict[str, Any]) -> dict[str, Any]:
             "payback_years": payback_years,
             "roi_25yr_percent": roi_25yr_pct,
             "cumulative_cashflow_25yr": cf_25yr,
+            "stress_test": {
+                "payback_years": round(stressed_cost / s_year1, 2),
+                "roi_25yr_percent": s_roi,
+                "year25_cashflow_pkr": s_cf[-1],
+            },
         },
         "bom": bom,
         "sun_shading": {
